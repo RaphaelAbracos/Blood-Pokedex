@@ -1,0 +1,10 @@
+/// Servidor da Pokédex: consulta a PokeAPI uma vez, monta o atlas de sprites e serve a página.
+Package {
+    name: "pokedex"
+    version: "0.1.0"
+    entry: "pokedex.main"
+    deps: [
+        Dep { name: "http", source: .Blood, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
+        Dep { name: "image", source: .Blood }
+    ]
+}

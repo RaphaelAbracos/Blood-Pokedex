@@ -1,0 +1,128 @@
+/// Atlas: todos os sprites numa imagem só, para o navegador fazer uma requisição em vez de 1351.
+namespace pokedex.atlas
+
+pub const COLUNAS: u64 = 37
+/// Lado da célula. O sprite ocupa no máximo `UTIL`; a sobra evita que vizinhos vazem no mipmap.
+pub const CELULA: u64 = 104
+const UTIL: u64 = 96
+
+const BASE: str = "https://raw.githubusercontent.com/PokeAPI/sprites/master/sprites/pokemon"
+const EM_VOO: u64 = 24
+const LOTE: u64 = 200
+const TENTATIVAS: u64 = 3
+
+/// Sprites que não baixaram nem depois de todas as tentativas.
+@derive(Copy)
+pub struct Incompleto { pub faltam: u64 }
+
+fn arquivo(pasta: str, id: u32) -> str { "$pasta/$id.png" }
+
+/// Baixa só os sprites que ainda não estão em `pasta`. Se parar no meio, a próxima vez continua dali.
+pub fn baixar(lista: Vec<pokedex.catalogo.Pokemon>, pasta: str)
+    needs { http.Client, std.sys.Fs, std.sys.Stdio }
+    fails { Incompleto, std.sys.IoError }
+{
+    std.sys.Fs.make_dir_all(pasta)?
+    let faltam: Vec<u32> = []
+    for _ in 0..TENTATIVAS {
+        faltam = []
+        let vistos: Set<u32> = Set.new()
+        for p in lista {
+            if vistos.insert(p.sprite) && !std.sys.Fs.exists(arquivo(pasta, p.sprite))? { faltam.push(p.sprite) }
+        }
+        if faltam.is_empty() { return }
+        std.sys.Stdio.eprintln("Baixando ${faltam.len()} sprites...")
+        let i: u64 = 0
+        while i < faltam.len() {
+            let fim = std.num.min(i + LOTE, faltam.len())
+            baixar_lote(faltam.slice(i, fim), pasta)?
+            i = fim
+        }
+    }
+    let restantes: u64 = 0
+    for id in faltam { if !std.sys.Fs.exists(arquivo(pasta, id))? { restantes += 1 } }
+    if restantes > 0 { fail Incompleto { faltam: restantes } }
+}
+
+fn baixar_lote(ids: Vec<u32>, pasta: str) needs { http.Client, std.sys.Fs } fails { std.sys.IoError } {
+    let pedidos: Vec<http.ClientRequest> = []
+    for id in ids { pedidos.push(http.ClientRequest.get("$BASE/$id.png")) }
+    let respostas = http.Client.execute_all(pedidos, EM_VOO)
+    for i in 0..ids.len() {
+        // Falhas ficam para a próxima tentativa: o arquivo continua faltando.
+        if respostas[i] is .Ok(r) {
+            if r.status == 200 { std.sys.Fs.write(arquivo(pasta, ids[i]), r.body)? }
+        }
+    }
+}
+
+/// Monta o atlas na ordem de `lista` e anota em cada Pokémon o lado do seu desenho.
+pub fn montar(mut lista: Vec<pokedex.catalogo.Pokemon>, pasta: str) -> Vec<u8>
+    needs { std.sys.Fs }
+    fails { image.Error, std.sys.IoError }
+{
+    let linhas = (lista.len() + COLUNAS - 1) / COLUNAS
+    let largura = COLUNAS * CELULA
+    let altura = linhas * CELULA
+    let tela: Vec<u8> = Vec.filled(largura * altura * 4, 0)
+    for i in 0..lista.len() {
+        let desenho = image.decode(std.sys.Fs.read(arquivo(pasta, lista[i].sprite))?, image.Caps.default())?
+        let x = i % COLUNAS * CELULA
+        let y = i / COLUNAS * CELULA
+        lista[i].lado = colar(desenho, mut tela, largura, x, y)?.to_u32()
+    }
+    image.webp_encode(image.Image { w: largura.to_u32(), h: altura.to_u32(), pixels: tela })?
+}
+
+@derive(Copy)
+struct Caixa { x: u64, y: u64, w: u64, h: u64 }
+
+/// O menor retângulo com todos os pixels visíveis. Os sprites vêm com muita borda vazia.
+fn caixa(img: image.Image) -> Caixa {
+    let w = img.w.to_u64()
+    let h = img.h.to_u64()
+    let x0 = w
+    let y0 = h
+    let x1: u64 = 0
+    let y1: u64 = 0
+    for y in 0..h {
+        for x in 0..w {
+            if img.pixels[(y * w + x) * 4 + 3] > 8 {
+                x0 = std.num.min(x0, x)
+                y0 = std.num.min(y0, y)
+                x1 = std.num.max(x1, x + 1)
+                y1 = std.num.max(y1, y + 1)
+            }
+        }
+    }
+    if x1 == 0 { Caixa { x: 0, y: 0, w: 0, h: 0 } } else { Caixa { x: x0, y: y0, w: x1 - x0, h: y1 - y0 } }
+}
+
+/// Cola o desenho recortado no centro da célula em (`cx`, `cy`) e devolve o maior lado dele.
+fn colar(img: image.Image, mut tela: Vec<u8>, largura: u64, cx: u64, cy: u64) -> u64 fails { image.Error } {
+    let c = caixa(img)
+    let lado = std.num.max(c.w, c.h)
+    if lado > UTIL {
+        let w = std.num.max(img.w.to_u64() * UTIL / lado, 1)
+        let h = std.num.max(img.h.to_u64() * UTIL / lado, 1)
+        let menor = image.resample(img, w.to_u32(), h.to_u32(), .Lanczos)?
+        // O arredondamento pode deixar um pixel de sobra; a margem da célula o absorve.
+        return copiar(menor, caixa(menor), mut tela, largura, cx, cy)
+    }
+    copiar(img, c, mut tela, largura, cx, cy)
+}
+
+fn copiar(img: image.Image, c: Caixa, mut tela: Vec<u8>, largura: u64, cx: u64, cy: u64) -> u64 {
+    let px = cx + (CELULA - c.w) / 2
+    let py = cy + (CELULA - c.h) / 2
+    for y in 0..c.h {
+        let de = ((c.y + y) * img.w.to_u64() + c.x) * 4
+        let para = ((py + y) * largura + px) * 4
+        for x in 0..c.w {
+            // Pixel invisível fica zerado: a cor escondida só pioraria a compressão.
+            if img.pixels[de + x * 4 + 3] == 0 { continue }
+            for b in x * 4..x * 4 + 4 { tela[para + b] = img.pixels[de + b] }
+        }
+    }
+    std.num.max(c.w, c.h)
+}

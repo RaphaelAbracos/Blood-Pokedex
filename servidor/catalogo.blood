@@ -1,0 +1,87 @@
+/// Catálogo de Pokémon: uma única consulta GraphQL à PokeAPI, reduzida ao que a página usa.
+namespace pokedex.catalogo
+
+pub const URL: str = "https://graphql.pokeapi.co/v1beta2"
+
+/// Tudo de uma vez: a API GraphQL aceita 100 chamadas por hora por IP, e pelo REST seriam mais de 1300.
+const CONSULTA: str = r#"{"query":"{pokemon(order_by:{id:asc}){id name height weight pokemon_species_id pokemontypes(order_by:{slot:asc}){type_id} pokemonstats(order_by:{stat_id:asc}){base_stat} pokemonsprites{frente:sprites(path:\"front_default\")} pokemonspecy{generation_id}}}"}"#
+
+@derive(std.Json)
+struct Resposta { data: Dados }
+
+@derive(std.Json)
+struct Dados { pokemon: Vec<Bruto> }
+
+@derive(std.Json)
+struct Bruto {
+    id: u32
+    name: str
+    height: u32
+    weight: u32
+    pokemon_species_id: u32
+    pokemontypes: Vec<TipoBruto>
+    pokemonstats: Vec<StatBruto>
+    pokemonsprites: Vec<SpriteBruto>
+    pokemonspecy: EspecieBruta
+}
+
+@derive(std.Json, Copy)
+struct TipoBruto { type_id: u32 }
+
+@derive(std.Json, Copy)
+struct StatBruto { base_stat: u32 }
+
+@derive(std.Json)
+struct SpriteBruto { frente: Option<str> }
+
+@derive(std.Json, Copy)
+struct EspecieBruta { generation_id: u32 }
+
+/// Um Pokémon como a página o recebe.
+@derive(std.Json)
+pub struct Pokemon {
+    pub id: u32
+    pub nome: str
+    /// Número na Pokédex nacional; formas alternativas repetem o da espécie.
+    pub numero: u32
+    pub geracao: u32
+    /// Em decímetros, como na PokeAPI.
+    pub altura: u32
+    /// Em hectogramas, como na PokeAPI.
+    pub peso: u32
+    pub tipos: Vec<u32>
+    /// PS, ataque, defesa, ataque especial, defesa especial e velocidade.
+    pub stats: Vec<u32>
+    /// Id do arquivo de sprite. Difere de `id` nas formas que não têm sprite próprio.
+    pub sprite: u32
+    /// Lado do desenho dentro da célula do atlas, em pixels. Preenchido ao montar o atlas.
+    pub lado: u32 = 0
+}
+
+pub fn buscar() -> Vec<Pokemon> needs { http.Client } fails { http.ClientError } {
+    let pedido = http.ClientRequest.post(URL).with_json_body(CONSULTA)
+    let resposta = http.Client.execute(pedido)?.filter_status_ok()?.json<Resposta>()?
+    let saida: Vec<Pokemon> = Vec.with_capacity(resposta.data.pokemon.len())
+    for p in resposta.data.pokemon { saida.push(resumir(p)) }
+    saida
+}
+
+fn resumir(p: Bruto) -> Pokemon {
+    let tipos: Vec<u32> = []
+    for t in p.pokemontypes { tipos.push(t.type_id) }
+    let stats: Vec<u32> = []
+    for s in p.pokemonstats { stats.push(s.base_stat) }
+    let proprio = false
+    for s in p.pokemonsprites { if s.frente is .Some(_) { proprio = true } }
+    Pokemon {
+        id: p.id
+        nome: p.name.clone()
+        numero: p.pokemon_species_id
+        geracao: p.pokemonspecy.generation_id
+        altura: p.height
+        peso: p.weight
+        tipos
+        stats
+        sprite: if proprio { p.id } else { p.pokemon_species_id }
+    }
+}

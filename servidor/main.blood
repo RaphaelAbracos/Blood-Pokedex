@@ -1,0 +1,85 @@
+namespace pokedex
+
+const PORTA: u16 = 8080
+const PASTA: str = "dados"
+const CATALOGO: str = "dados/pokemon.json"
+const ATLAS: str = "dados/atlas.webp"
+
+/// O que a página recebe em `/api/pokemon`. `colunas` e `celula` dizem como ler o atlas.
+@derive(std.Json)
+struct Catalogo {
+    colunas: u64
+    celula: u64
+    pokemon: Vec<pokedex.catalogo.Pokemon>
+}
+
+/// Garante o catálogo e o atlas em disco. Só fala com a PokeAPI se faltar algum, ou se `refazer`.
+fn preparar(refazer: bool)
+    needs { http.Client, std.sys.Fs, std.sys.Stdio }
+    fails { http.ClientError, image.Error, pokedex.atlas.Incompleto, std.sys.IoError }
+{
+    if !refazer && std.sys.Fs.exists(CATALOGO)? && std.sys.Fs.exists(ATLAS)? { return }
+    if refazer { pokedex.detalhes.esquecer()? }
+    std.sys.Stdio.eprintln("Consultando a PokeAPI (GraphQL)...")
+    let lista = pokedex.catalogo.buscar()?
+    std.sys.Stdio.eprintln("${lista.len()} Pokémon.")
+    let sprites = "$PASTA/sprites"
+    pokedex.atlas.baixar(lista, sprites)?
+    std.sys.Stdio.eprintln("Montando o atlas...")
+    let atlas = pokedex.atlas.montar(mut lista, sprites)?
+    std.sys.Fs.write(ATLAS, atlas)?
+    let c = Catalogo { colunas: pokedex.atlas.COLUNAS, celula: pokedex.atlas.CELULA, pokemon: lista }
+    std.sys.write_text(CATALOGO, std.json.encode(c))?
+}
+
+fn arquivos() -> Vec<pokedex.site.Arquivo> needs { std.sys.Fs } fails { std.sys.IoError } {
+    [
+        pokedex.site.Arquivo.new("/", "text/html; charset=utf-8", std.sys.Fs.read("web/index.html")?, true)
+        pokedex.site.Arquivo.new("/app.css", "text/css; charset=utf-8", std.sys.Fs.read("web/app.css")?, true)
+        pokedex.site.Arquivo.new("/app.js", "text/javascript; charset=utf-8", std.sys.Fs.read("web/app.js")?, true)
+        pokedex.site.Arquivo.new("/detalhes.js", "text/javascript; charset=utf-8", std.sys.Fs.read("web/detalhes.js")?, true)
+        pokedex.site.Arquivo.new("/bolhas.wasm", "application/wasm", std.sys.Fs.read("web/bolhas.wasm")?, true)
+        pokedex.site.Arquivo.new("/api/pokemon", "application/json", std.sys.Fs.read(CATALOGO)?, true)
+        pokedex.site.Arquivo.new("/atlas.webp", "image/webp", std.sys.Fs.read(ATLAS)?, false)
+    ]
+}
+
+/// Uso: `pokedex [porta] [--atualizar]`, a partir da raiz do projeto.
+pub fn main() -> u8 {
+    provide { http.Client.Host } {
+        let porta = PORTA
+        let refazer = false
+        for a in std.os.args() {
+            if a == "--atualizar" { refazer = true } else { porta = (std.num.parse_u64(a) ?? 8080).to_u16() }
+        }
+        try {
+            preparar(refazer)?
+            provide { pokedex.site.Site(arquivos()?) } {
+                std.sys.Stdio.eprintln("Pokédex em http://127.0.0.1:$porta")
+                http.serve(porta)?
+            }
+            0
+        } catch {
+            pokedex.atlas.Incompleto { faltam } => {
+                std.sys.Stdio.eprintln("Faltaram $faltam sprites. Rode de novo para continuar de onde parou.")
+                1
+            }
+            http.ClientError.Request { .. } | http.ClientError.Response { .. } => {
+                std.sys.Stdio.eprintln("A PokeAPI não respondeu. Tente de novo em alguns minutos.")
+                1
+            }
+            image.Error.Malformed | image.Error.Unsupported | image.Error.PixelLimit { .. } => {
+                std.sys.Stdio.eprintln("Sprite ilegível em dados/sprites. Apague a pasta e rode de novo.")
+                1
+            }
+            std.sys.IoError { path, kind } => {
+                std.sys.Stdio.eprintln("Erro de E/S em $path: $kind. Rode a partir da raiz do projeto.")
+                1
+            }
+            _ => {
+                std.sys.Stdio.eprintln("Rotas em conflito.")
+                1
+            }
+        }
+    }
+}

@@ -1,0 +1,74 @@
+/// Rotas HTTP. Os arquivos da página são lidos uma vez na partida e servidos da memória, com ETag.
+/// Os dados da ficha completa vêm de `pokedex.detalhes`, sob demanda.
+namespace pokedex.site
+
+pub struct Arquivo {
+    pub rota: str
+    pub tipo: str
+    pub corpo: Vec<u8>
+    /// Versão em gzip, ou vazia quando não compensa.
+    priv gzip: Vec<u8>
+    priv etag: str
+}
+
+pub fn Arquivo.new(rota: str, tipo: str, move corpo: Vec<u8>, comprimir: bool) -> Arquivo {
+    let gzip: Vec<u8> = if comprimir { std.compress.gzip.compress(corpo) } else { [] }
+    let etag = "\"${std.hash.xxh64(corpo, 0)}\""
+    Arquivo { rota: rota.clone(), tipo: tipo.clone(), corpo, gzip, etag }
+}
+
+const ROTA_REFERENCIA: u32 = 1000
+const ROTA_POKEMON: u32 = 1001
+
+/// Cada arquivo ganha a rota de número igual à sua posição na lista.
+pub layer Site(move arquivos: Vec<Arquivo>): http.App needs { http.Client, std.sys.Fs } {
+    fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
+        for i in 0..arquivos.len() { b.add(.Get, arquivos[i].rota, i.to_u32())? }
+        b.add(.Get, "/api/referencia", ROTA_REFERENCIA)?
+        b.add(.Get, "/api/pokemon/{id}", ROTA_POKEMON)?
+    }
+
+    fn handle(mut req: http.Request) -> http.Response {
+        if http.unmatched_response(req) is .Some(resposta) { return resposta }
+        match req.route_id {
+            ROTA_REFERENCIA => detalhar(.None, req)
+            ROTA_POKEMON => {
+                let id = std.num.parse_u64(req.param(0) ?? "") ?? 0
+                if id == 0 || id > 99_999 { return recusar(404, "Pokémon desconhecido.") }
+                detalhar(.Some(id.to_u32()), req)
+            }
+            _ => responder(arquivos[req.route_id.to_u64()], req)
+        }
+    }
+}
+
+/// Com id, os dados daquele Pokémon; sem id, a referência comum a todos.
+fn detalhar(id: Option<u32>, req: http.Request) -> http.Response needs { http.Client, std.sys.Fs } {
+    try {
+        let corpo = if id is .Some(n) { pokedex.detalhes.pokemon(n)? } else { pokedex.detalhes.referencia()? }
+        responder(Arquivo.new("", "application/json", move corpo, true), req)
+    } catch {
+        pokedex.detalhes.Falha.Desconhecido => recusar(404, "Pokémon desconhecido.")
+        pokedex.detalhes.Falha.Limite => recusar(503, "A PokeAPI limita as consultas por hora. Tente mais tarde.")
+        pokedex.detalhes.Falha.Indisponivel => recusar(502, "A PokeAPI não respondeu. Tente de novo em instantes.")
+    }
+}
+
+fn recusar(status: u16, motivo: str) -> http.Response {
+    http.Response.text(status, motivo.clone()).with_header("Cache-Control", "no-store")
+}
+
+fn responder(a: Arquivo, req: http.Request) -> http.Response {
+    if req.header("if-none-match") is .Some(visto) {
+        if visto.contains(a.etag) { return http.Response.empty(304).with_header("ETag", a.etag) }
+    }
+    let aceita = req.header("accept-encoding") ?? ""
+    let comprimido = !a.gzip.is_empty() && aceita.contains("gzip")
+    let corpo = if comprimido { a.gzip.clone() } else { a.corpo.clone() }
+    let r = http.Response.bytes(200, move corpo)
+        .with_content_type(a.tipo)
+        .with_header("ETag", a.etag)
+        .with_header("Cache-Control", "no-cache")
+        .with_header("Vary", "Accept-Encoding")
+    if comprimido { r.with_header("Content-Encoding", "gzip") } else { r }
+}

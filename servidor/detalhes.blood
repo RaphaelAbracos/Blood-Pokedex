@@ -1,0 +1,76 @@
+/// Dados da ficha completa, buscados só quando alguém a abre e guardados em disco.
+///
+/// A resposta do GraphQL segue como veio: quem a interpreta é a página. Os golpes são só números
+/// aqui; nomes, tipos e TMs vêm da referência, que é uma só para todos os Pokémon.
+namespace pokedex.detalhes
+
+const PASTA: str = "dados/detalhes"
+const PROFUNDIDADE: u64 = 64
+
+const REFERENCIA: str = r#"{"query":"{golpes:move{id name type_id power accuracy pp classe:move_damage_class_id nomes:movenames(where:{language_id:{_eq:9}}){name}} jogos:versiongroup(order_by:{order:asc}){id name versions{nomes:versionnames(where:{language_id:{_eq:9}}){name}}} maquinas:machine{move_id version_group_id item{name}} metodos:movelearnmethod{id name}}"}"#
+
+const ANTES_DO_ID: str = r#"{"query":"{pokemon(where:{id:{_eq:"#
+
+const DEPOIS_DO_ID: str = r#"}}){id base_experience pokemonsprites{sprites} pokemoncries{cries} golpes:pokemonmoves(order_by:[{version_group_id:asc},{level:asc},{order:asc}]){m:move_id l:level t:move_learn_method_id v:version_group_id} pokemonabilities(order_by:{slot:asc}){is_hidden ability{name nomes:abilitynames(where:{language_id:{_eq:9}}){name} textos:abilityflavortexts(where:{language_id:{_eq:9}},order_by:{version_group_id:desc},limit:1){flavor_text}}} pokemonstats(order_by:{stat_id:asc}){effort} pokemontypes{type{eficacias:TypeefficaciesByTargetTypeId{damage_type_id damage_factor}}} especie:pokemonspecy{capture_rate base_happiness gender_rate hatch_counter is_legendary is_mythical is_baby growthrate{name} nomes:pokemonspeciesnames(where:{language_id:{_eq:9}}){genus} textos:pokemonspeciesflavortexts(where:{language_id:{_eq:9}},order_by:{version_id:desc},limit:1){flavor_text} pokemonegggroups{egggroup{name}} pokemons(order_by:{id:asc}){id} evolutionchain{pokemonspecies(order_by:{order:asc}){id evolves_from_species_id pokemonevolutions{evolutiontrigger{name} min_level min_happiness min_affection min_beauty min_move_count min_steps min_damage_taken time_of_day gender_id needs_overworld_rain turn_upside_down relative_physical_stats item{name} segurando:ItemByHeldItemId{name} move{name} type{name} usedmove{name} location{name} region{name} equipe:PokemonspecyByPartySpeciesId{name} equipe_tipo:TypeByPartyTypeId{name} troca:PokemonspecyByTradeSpeciesId{name} forma:evolved_pokemon_form{form_name} forma_de:required_pokemon_form{form_name}}}}}}}"}"#
+
+/// Apaga o que está guardado, para a próxima ficha buscar tudo de novo.
+pub fn esquecer() needs { std.sys.Fs } fails { std.sys.IoError } {
+    if std.sys.Fs.exists(PASTA)? { std.sys.Fs.remove_tree(PASTA)? }
+}
+
+pub enum Falha {
+    /// Não existe Pokémon com esse id.
+    Desconhecido
+    /// Passou do limite de chamadas por hora da PokeAPI.
+    Limite
+    Indisponivel
+}
+
+/// Golpes, TMs, jogos e formas de aprender.
+pub fn referencia() -> Vec<u8> needs { http.Client, std.sys.Fs } fails { Falha } {
+    guardado("$PASTA/referencia.json", REFERENCIA)?
+}
+
+/// Tudo o que só vale para um Pokémon.
+pub fn pokemon(id: u32) -> Vec<u8> needs { http.Client, std.sys.Fs } fails { Falha } {
+    guardado("$PASTA/$id.json", "$ANTES_DO_ID$id$DEPOIS_DO_ID")?
+}
+
+fn guardado(arquivo: str, consulta: str) -> Vec<u8> needs { http.Client, std.sys.Fs } fails { Falha } {
+    try { return std.sys.Fs.read(arquivo)? } catch { std.sys.IoError { .. } => {} }
+    let corpo = consultar(consulta)?
+    // Sem disco a ficha ainda abre; só não fica guardada.
+    try {
+        std.sys.Fs.make_dir_all(PASTA)?
+        std.sys.Fs.write_atomic(arquivo, corpo)?
+    } catch { std.sys.IoError { .. } => {} }
+    corpo
+}
+
+fn consultar(consulta: str) -> Vec<u8> needs { http.Client } fails { Falha } {
+    let pedido = http.ClientRequest.post(pokedex.catalogo.URL).with_json_body(consulta)
+    let resposta = http.Client.execute(pedido) ?? fail .Indisponivel
+    if resposta.status == 429 { fail .Limite }
+    if resposta.status != 200 { fail .Indisponivel }
+    conferir(resposta.body)?
+    resposta.body
+}
+
+/// O GraphQL responde 200 até quando falha. Nada com erro pode ir para o disco.
+fn conferir(corpo: Vec<u8>) fails { Falha } {
+    let json = std.json.decode_value_bytes(corpo, PROFUNDIDADE) ?? fail .Indisponivel
+    let .Some(dados) = json.get_view("data") else { fail .Indisponivel }
+    if json.get_view("errors") is .Some(_) { fail .Indisponivel }
+    if dados.get_view("pokemon") is .Some(lista) {
+        if lista.at_view(0) is .None { fail .Desconhecido }
+    }
+}
+
+test "resposta com erro do GraphQL é recusada" {
+    let ruim = std.bytes.of_str(r#"{"errors":[{"message":"x"}]}"#)
+    assert (try conferir(ruim)).is_err()
+    let vazia = std.bytes.of_str(r#"{"data":{"pokemon":[]}}"#)
+    assert (try conferir(vazia)).is_err()
+    let boa = std.bytes.of_str(r#"{"data":{"pokemon":[{"id":25}]}}"#)
+    assert (try conferir(boa)).is_ok()
+}

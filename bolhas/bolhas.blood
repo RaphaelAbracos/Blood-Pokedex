@@ -1,0 +1,298 @@
+/// Física das bolhas: pura, sem estado global e sem alocar. O JavaScript é dono da memória e passa
+/// os buffers a cada chamada; o WebGL lê as posições direto deles.
+namespace bolhas
+
+/// Uma bolha. Os quatro primeiros campos são lidos pela GPU: não mude a ordem.
+@repr(C) @derive(Copy)
+pub struct Corpo {
+    pub x: f32
+    pub y: f32
+    pub r: f32
+    pub brilho: f32
+    pub vx: f32
+    pub vy: f32
+    /// Ponto do mundo para onde a bolha volta quando não há busca.
+    pub casa_x: f32
+    pub casa_y: f32
+    /// Multiplicador do raio, conforme a altura do Pokémon.
+    pub porte: f32
+    /// 1 se o Pokémon atende à busca, 0 se não.
+    pub achado: f32
+}
+
+/// O que muda de um quadro para o outro. Só `f32`, para o JavaScript preencher com um `Float32Array`.
+@repr(C) @derive(Copy)
+pub struct Cena {
+    pub mundo_w: f32
+    pub mundo_h: f32
+    /// Retângulo do mundo em volta da barra. Numa busca, os achados ficam dentro dele.
+    pub tela_x: f32
+    pub tela_y: f32
+    pub tela_w: f32
+    pub tela_h: f32
+    /// Meia largura e meia altura da barra de busca, sempre no centro da tela.
+    pub barra_w: f32
+    pub barra_h: f32
+    /// Espaço entre a barra e as bolhas.
+    pub folga_barra: f32
+    pub raio: f32
+    pub raio_busca: f32
+    /// Menor raio da bolha em destaque.
+    pub raio_foco: f32
+    pub buscando: f32
+    /// Índice da bolha em destaque, ou -1.
+    pub foco: f32
+    pub tempo: f32
+    pub dt: f32
+    /// 1 no uso normal, 0 quando a pessoa prefere menos movimento.
+    pub deriva: f32
+}
+
+const FOLGA: f32 = 1.5
+const VEL_MAX: f32 = 900.0
+const VOLTAS: u64 = 2
+
+/// Seno aproximado por parábolas, com período 1. Evita importar a libm no WebAssembly.
+fn onda(volta: f32) -> f32 {
+    let f = volta - std.f32.floor(volta)
+    if f < 0.5 { 16.0 * f * (0.5 - f) } else { -16.0 * (f - 0.5) * (1.0 - f) }
+}
+
+fn prender(v: f32, lo: f32, hi: f32) -> f32 {
+    if hi < lo { (lo + hi) * 0.5 } else { std.f32.max(lo, std.f32.min(v, hi)) }
+}
+
+/// Espalha as casas numa grade que cobre o mundo. A `semente` decide quem fica onde.
+/// As bolhas nascem em casa, com raio zero.
+pub fn semear(mut corpos: [Corpo], cena: Cena, semente: u32) {
+    let n = corpos.len()
+    if n == 0 { return }
+    let colunas = std.num.max(std.f32.sqrt(n.to_f32() * cena.mundo_w / cena.mundo_h).to_u64(), 1)
+    let linhas = (n + colunas - 1) / colunas
+    let passo_y = cena.mundo_h / linhas.to_f32()
+    embaralhar(mut corpos, semente)
+    for i in 0..n {
+        let vaga = corpos[i].x.to_u64()
+        // Divide as vagas por igual entre as linhas, para a última não ficar com um buraco.
+        let linha = vaga * linhas / n
+        let primeira = (linha * n + linhas - 1) / linhas
+        let seguinte = ((linha + 1) * n + linhas - 1) / linhas
+        let passo_x = cena.mundo_w / (seguinte - primeira).to_f32()
+        let recuo: f32 = if linha % 2 == 0 { 0.25 } else { 0.75 }
+        corpos[i].casa_x = ((vaga - primeira).to_f32() + recuo) * passo_x
+        corpos[i].casa_y = (linha.to_f32() + 0.5) * passo_y
+        corpos[i].x = corpos[i].casa_x
+        corpos[i].y = corpos[i].casa_y
+        corpos[i].r = 0.0
+        corpos[i].brilho = 0.0
+        corpos[i].vx = 0.0
+        corpos[i].vy = 0.0
+    }
+}
+
+/// Sorteia que bolha fica com cada vaga (Fisher-Yates). A vaga fica guardada em `x` até virar posição.
+fn embaralhar(mut corpos: [Corpo], semente: u32) {
+    let n = corpos.len()
+    for i in 0..n { corpos[i].x = i.to_f32() }
+    // Gerador de Park e Miller: o estado vai de 1 a 2^31 - 2.
+    let estado = semente.to_u64() % 2_147_483_646 + 1
+    for k in 1..n {
+        let i = n - k
+        estado = estado * 48_271 % 2_147_483_647
+        let j = estado % (i + 1)
+        let guardada = corpos[i].x
+        corpos[i].x = corpos[j].x
+        corpos[j].x = guardada
+    }
+}
+
+/// Avança a simulação. `inicio` e `itens` são rascunho da grade de colisão:
+/// `itens` precisa de uma posição por bolha, `inicio` de quantas células se quiser, mais uma.
+pub fn passo(mut corpos: [Corpo], cena: Cena, mut inicio: [u32], mut itens: [u32]) {
+    let maior = mover(mut corpos, cena)
+    for _ in 0..VOLTAS {
+        separar(mut corpos, cena, maior, mut inicio, mut itens)
+        for c in mut corpos { conter(mut c, cena) }
+    }
+}
+
+/// Numa busca, quem não foi achado vira fundo: volta para casa e não colide.
+fn solido(c: Corpo, cena: Cena) -> bool { cena.buscando == 0.0 || c.achado == 1.0 }
+
+/// Aplica forças, velocidade e raio. Devolve o maior raio entre as bolhas que colidem.
+fn mover(mut corpos: [Corpo], cena: Cena) -> f32 {
+    let dt = cena.dt
+    let centro_x = cena.tela_x + cena.tela_w * 0.5
+    let centro_y = cena.tela_y + cena.tela_h * 0.5
+    let atrito = 1.0 / (1.0 + 4.2 * dt)
+    let suave = std.f32.min(dt * 7.0, 1.0)
+    let maior: f32 = 1.0
+    for i in 0..corpos.len() {
+        let c = corpos[i]
+        let fase = i.to_f32() * 0.618034
+        let ax = onda(cena.tempo * 0.11 + fase) * 65.0 * cena.deriva
+        let ay = onda(cena.tempo * 0.087 + fase * 1.7) * 75.0 * cena.deriva
+        let atraida = cena.buscando == 1.0 && c.achado == 1.0
+        if atraida {
+            ax += prender((centro_x - c.x) * 7.0, -1500.0, 1500.0)
+            ay += prender((centro_y - c.y) * 7.0, -1500.0, 1500.0)
+        } else {
+            ax += (c.casa_x - c.x) * 5.0
+            ay += (c.casa_y - c.y) * 5.0
+        }
+        c.vx = prender((c.vx + ax * dt) * atrito, -VEL_MAX, VEL_MAX)
+        c.vy = prender((c.vy + ay * dt) * atrito, -VEL_MAX, VEL_MAX)
+        c.x += c.vx * dt
+        c.y += c.vy * dt
+
+        let r = cena.raio * c.porte
+        let brilho: f32 = 1.0
+        if atraida { r = cena.raio_busca * c.porte }
+        if cena.buscando == 1.0 && !atraida {
+            r *= 0.6
+            brilho = 0.13
+        }
+        if i.to_f32() == cena.foco { r = std.f32.max(r * 1.25, cena.raio_foco) }
+        c.r += (r - c.r) * suave
+        c.brilho += (brilho - c.brilho) * suave
+        if solido(c, cena) { maior = std.f32.max(maior, c.r) }
+        corpos[i] = c
+    }
+    maior
+}
+
+/// Afasta as bolhas que se tocam. A grade limita as comparações às nove células vizinhas.
+fn separar(mut corpos: [Corpo], cena: Cena, maior: f32, mut inicio: [u32], mut itens: [u32]) {
+    if inicio.len() < 2 || itens.len() < corpos.len() { return }
+    let lado = std.f32.max(
+        (maior + FOLGA) * 2.0
+        std.f32.sqrt(cena.mundo_w * cena.mundo_h / (inicio.len() - 1).to_f32()) * 1.2 + 1.0
+    )
+    let gw = (cena.mundo_w / lado).to_u64() + 1
+    let gh = (cena.mundo_h / lado).to_u64() + 1
+    let celulas = gw * gh
+    if celulas + 1 > inicio.len() { return }
+
+    for k in 0..celulas + 1 { inicio[k] = 0 }
+    for i in 0..corpos.len() {
+        if solido(corpos[i], cena) { inicio[celula(corpos[i], lado, gw, gh)] += 1 }
+    }
+    let soma: u32 = 0
+    for k in 0..celulas + 1 {
+        soma += inicio[k]
+        inicio[k] = soma
+    }
+    for i in 0..corpos.len() {
+        if solido(corpos[i], cena) {
+            let k = celula(corpos[i], lado, gw, gh)
+            inicio[k] -= 1
+            itens[inicio[k].to_u64()] = i.to_u32()
+        }
+    }
+
+    for i in 0..corpos.len() {
+        if !solido(corpos[i], cena) { continue }
+        let k = celula(corpos[i], lado, gw, gh)
+        let cx = k % gw
+        let cy = k / gw
+        for ny in std.num.max(cy, 1) - 1..std.num.min(cy + 2, gh) {
+            for nx in std.num.max(cx, 1) - 1..std.num.min(cx + 2, gw) {
+                let viz = ny * gw + nx
+                for p in inicio[viz].to_u64()..inicio[viz + 1].to_u64() {
+                    let j = itens[p].to_u64()
+                    if j > i { afastar(mut corpos, i, j, cena.foco) }
+                }
+            }
+        }
+    }
+}
+
+fn celula(c: Corpo, lado: f32, gw: u64, gh: u64) -> u64 {
+    let x = std.num.min((std.f32.max(c.x, 0.0) / lado).to_u64(), gw - 1)
+    let y = std.num.min((std.f32.max(c.y, 0.0) / lado).to_u64(), gh - 1)
+    y * gw + x
+}
+
+fn afastar(mut corpos: [Corpo], i: u64, j: u64, foco: f32) {
+    let a = corpos[i]
+    let b = corpos[j]
+    let dx = b.x - a.x
+    let dy = b.y - a.y
+    let alcance = a.r + b.r + FOLGA
+    let d2 = dx * dx + dy * dy
+    if d2 >= alcance * alcance { return }
+    let d = std.f32.sqrt(d2)
+    // Duas bolhas no mesmo ponto não têm direção: separa na horizontal.
+    let nx: f32 = if d > 0.001 { dx / d } else { 1.0 }
+    let ny: f32 = if d > 0.001 { dy / d } else { 0.0 }
+    let sobra = (alcance - d) * 0.5
+    // A bolha em foco não sai de baixo do cursor: a outra cede o espaço todo.
+    let pa: f32 = if i.to_f32() == foco { 0.0 } else if j.to_f32() == foco { 1.0 } else { 0.5 }
+    a.x -= nx * sobra * pa
+    a.y -= ny * sobra * pa
+    b.x += nx * sobra * (1.0 - pa)
+    b.y += ny * sobra * (1.0 - pa)
+    // Encontro macio: some só parte da velocidade de aproximação.
+    let vn = (b.vx - a.vx) * nx + (b.vy - a.vy) * ny
+    if vn < 0.0 {
+        a.vx += vn * nx * 0.4
+        a.vy += vn * ny * 0.4
+        b.vx -= vn * nx * 0.4
+        b.vy -= vn * ny * 0.4
+    }
+    corpos[i] = a
+    corpos[j] = b
+}
+
+/// Mantém a bolha dentro do mundo (ou da tela, se foi achada) e fora da barra de busca.
+fn conter(mut c: Corpo, cena: Cena) {
+    // A barra é uma cápsula: um segmento horizontal engrossado por `barra_h`.
+    let cx = cena.tela_x + cena.tela_w * 0.5
+    let cy = cena.tela_y + cena.tela_h * 0.5
+    let meio = std.f32.max(cena.barra_w - cena.barra_h, 0.0)
+    let dx = c.x - prender(c.x, cx - meio, cx + meio)
+    let dy = c.y - cy
+    let alcance = cena.barra_h + c.r + cena.folga_barra
+    let d2 = dx * dx + dy * dy
+    // Quem mora do outro lado da barra passa por baixo dela, em vez de ficar preso.
+    let atraida = cena.buscando == 1.0 && c.achado == 1.0
+    let casa_livre = std.f32.abs(c.casa_y - cy) > alcance || std.f32.abs(c.casa_x - cx) > meio + alcance
+    let atravessa = !atraida && casa_livre && dy * (c.casa_y - cy) < 0.0
+    if !atravessa && d2 < alcance * alcance {
+        let d = std.f32.sqrt(d2)
+        let nx: f32 = if d > 0.001 { dx / d } else { 0.0 }
+        let ny: f32 = if d > 0.001 { dy / d } else { 1.0 }
+        c.x += nx * (alcance - d)
+        c.y += ny * (alcance - d)
+        let vn = c.vx * nx + c.vy * ny
+        if vn < 0.0 {
+            c.vx -= vn * nx
+            c.vy -= vn * ny
+        }
+    }
+    if atraida {
+        c.x = prender(c.x, cena.tela_x + c.r, cena.tela_x + cena.tela_w - c.r)
+        c.y = prender(c.y, cena.tela_y + c.r, cena.tela_y + cena.tela_h - c.r)
+    } else {
+        c.x = prender(c.x, c.r, cena.mundo_w - c.r)
+        c.y = prender(c.y, c.r, cena.mundo_h - c.r)
+    }
+}
+
+/// Índice da bolha sob o ponto, ou -1. Bolhas apagadas pela busca não contam.
+pub fn tocar(corpos: [Corpo], cena: Cena, x: f32, y: f32) -> i32 {
+    let melhor: i32 = -1
+    let menor: f32 = 1.0
+    for i in 0..corpos.len() {
+        let c = corpos[i]
+        if !solido(c, cena) || c.r <= 0.0 { continue }
+        let dx = x - c.x
+        let dy = y - c.y
+        let d = (dx * dx + dy * dy) / (c.r * c.r)
+        if d < menor {
+            menor = d
+            melhor = i.to_i32()
+        }
+    }
+    melhor
+}

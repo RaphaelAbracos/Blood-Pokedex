@@ -1,0 +1,7 @@
+/// Física das bolhas. Compila para WebAssembly e roda no navegador.
+Package {
+    name: "bolhas"
+    version: "0.1.0"
+    caps: []
+    ffi: Ffi { symbols: ["bolhas_semear", "bolhas_passo", "bolhas_tocar"] }
+}

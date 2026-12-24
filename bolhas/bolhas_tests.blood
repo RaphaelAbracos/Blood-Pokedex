@@ -1,0 +1,143 @@
+namespace bolhas
+
+const N: u64 = 1351
+
+fn cena_teste(buscando: f32) -> Cena {
+    Cena {
+        mundo_w: 1600.0, mundo_h: 900.0
+        tela_x: 0.0, tela_y: 0.0, tela_w: 1600.0, tela_h: 900.0
+        barra_w: 260.0, barra_h: 34.0, folga_barra: 10.0
+        raio: 13.0, raio_busca: 40.0, raio_foco: 38.0, buscando, foco: -1.0
+        tempo: 0.0, dt: 0.016, deriva: 1.0
+    }
+}
+
+fn mundo_novo(cena: Cena, achados: u64) -> Vec<Corpo> {
+    let zero = Corpo { x: 0.0, y: 0.0, r: 0.0, brilho: 0.0, vx: 0.0, vy: 0.0, casa_x: 0.0, casa_y: 0.0, porte: 1.0, achado: 0.0 }
+    let corpos: Vec<Corpo> = Vec.filled(N, zero)
+    for i in 0..achados { corpos[i].achado = 1.0 }
+    semear(mut corpos, cena, 1)
+    corpos
+}
+
+fn rodar(mut corpos: Vec<Corpo>, cena: Cena, quadros: u64) {
+    let inicio: Vec<u32> = Vec.filled(4097, 0)
+    let itens: Vec<u32> = Vec.filled(N, 0)
+    let c = cena
+    for _ in 0..quadros {
+        c.tempo += c.dt
+        passo(mut corpos, c, mut inicio, mut itens)
+    }
+}
+
+fn distancia(a: Corpo, b: Corpo) -> f32 {
+    let dx = a.x - b.x
+    let dy = a.y - b.y
+    std.f32.sqrt(dx * dx + dy * dy)
+}
+
+test "cada bolha tem a sua casa, dentro do mundo" {
+    let cena = cena_teste(0.0)
+    let corpos = mundo_novo(cena, 0)
+    for i in 0..N {
+        assert corpos[i].casa_x >= 0.0 && corpos[i].casa_x <= cena.mundo_w
+        assert corpos[i].casa_y >= 0.0 && corpos[i].casa_y <= cena.mundo_h
+        for j in i + 1..N {
+            assert corpos[i].casa_x != corpos[j].casa_x || corpos[i].casa_y != corpos[j].casa_y
+        }
+    }
+}
+
+test "flutuando, ninguém sai do mundo nem cobre a barra" {
+    let cena = cena_teste(0.0)
+    let corpos = mundo_novo(cena, 0)
+    rodar(mut corpos, cena, 240)
+    for i in 0..N {
+        let c = corpos[i]
+        assert c.x >= c.r - 0.01 && c.x <= cena.mundo_w - c.r + 0.01
+        assert c.y >= c.r - 0.01 && c.y <= cena.mundo_h - c.r + 0.01
+        // O miolo da barra, onde fica o texto, está sempre livre.
+        let sobre_x = c.x > 800.0 - 226.0 && c.x < 800.0 + 226.0
+        assert !sobre_x || std.f32.max(c.y - 450.0, 450.0 - c.y) >= 34.0 + c.r
+    }
+}
+
+test "a busca reúne os achados em volta da barra, sem empilhar" {
+    let cena = cena_teste(1.0)
+    let corpos = mundo_novo(cena, 8)
+    rodar(mut corpos, cena, 400)
+    let centro = Corpo { x: 800.0, y: 450.0, r: 0.0, brilho: 0.0, vx: 0.0, vy: 0.0, casa_x: 0.0, casa_y: 0.0, porte: 1.0, achado: 0.0 }
+    for i in 0..8 {
+        assert distancia(corpos[i], centro) < 340.0
+        assert corpos[i].brilho > 0.95
+        for j in i + 1..8 { assert distancia(corpos[i], corpos[j]) > (corpos[i].r + corpos[j].r) * 0.9 }
+    }
+    assert corpos[8].brilho < 0.2
+}
+
+test "o toque acha a bolha visível e ignora a apagada" {
+    let cena = cena_teste(1.0)
+    let corpos = mundo_novo(cena, 1)
+    rodar(mut corpos, cena, 60)
+    assert tocar(corpos, cena, corpos[0].x, corpos[0].y) == 0
+    corpos[0].achado = 0.0
+    assert tocar(corpos, cena, corpos[0].x, corpos[0].y) == -1
+}
+
+/// Conta as bolhas longe de casa, fora as que moram embaixo da barra: essas podem ir para qualquer lado.
+fn longe_de_casa(corpos: Vec<Corpo>, cena: Cena) -> u64 {
+    let cx = cena.tela_x + cena.tela_w * 0.5
+    let cy = cena.tela_y + cena.tela_h * 0.5
+    let margem = cena.raio + 10.0
+    let n: u64 = 0
+    for c in corpos {
+        let coberta = std.f32.abs(c.casa_x - cx) < cena.barra_w + margem && std.f32.abs(c.casa_y - cy) < cena.barra_h + margem
+        if coberta { continue }
+        let dx = c.x - c.casa_x
+        let dy = c.y - c.casa_y
+        if dx * dx + dy * dy > 90.0 * 90.0 { n += 1 }
+    }
+    n
+}
+
+test "afastar o zoom não deixa ninguém sob a barra nem longe de casa" {
+    let cena = cena_teste(0.0)
+    // De perto a barra ocupa um terço do que ocupa com o mundo inteiro na tela.
+    cena.barra_w = 260.0 / 3.0
+    cena.barra_h = 34.0 / 3.0
+    cena.folga_barra = 10.0 / 3.0
+    let corpos = mundo_novo(cena, 0)
+    rodar(mut corpos, cena, 120)
+    for q in 1..=30 {
+        let zoom = 3.0 - q.to_f32() / 15.0
+        cena.barra_w = 260.0 / zoom
+        cena.barra_h = 34.0 / zoom
+        cena.folga_barra = 10.0 / zoom
+        rodar(mut corpos, cena, 1)
+    }
+    rodar(mut corpos, cena, 600)
+    for i in 0..N {
+        let c = corpos[i]
+        let sobre_x = c.x > 800.0 - 226.0 && c.x < 800.0 + 226.0
+        assert !sobre_x || std.f32.max(c.y - 450.0, 450.0 - c.y) >= 34.0
+    }
+    // A referência é um mundo que nunca mudou de zoom.
+    let parado = mundo_novo(cena, 0)
+    rodar(mut parado, cena, 800)
+    assert longe_de_casa(corpos, cena) <= longe_de_casa(parado, cena) + 2
+}
+
+test "sementes diferentes trocam as bolhas de lugar, a mesma semente repete" {
+    let cena = cena_teste(0.0)
+    let a = mundo_novo(cena, 0)
+    let b = mundo_novo(cena, 0)
+    let c = mundo_novo(cena, 0)
+    semear(mut b, cena, 2)
+    semear(mut c, cena, 1)
+    let iguais: u64 = 0
+    for i in 0..a.len() {
+        assert a[i].casa_x == c[i].casa_x && a[i].casa_y == c[i].casa_y
+        if a[i].casa_x == b[i].casa_x && a[i].casa_y == b[i].casa_y { iguais += 1 }
+    }
+    assert iguais * 50 < a.len()
+}

@@ -1,0 +1,13 @@
+/// A fronteira com o JavaScript. Cada buffer chega como (ponteiro, quantidade) e `Cena` como ponteiro.
+namespace bolhas
+
+@export("bolhas_semear")
+pub fn exporta_semear(mut corpos: [Corpo], cena: Cena, semente: u32) { semear(mut corpos, cena, semente) }
+
+@export("bolhas_passo")
+pub fn exporta_passo(mut corpos: [Corpo], cena: Cena, mut inicio: [u32], mut itens: [u32]) {
+    passo(mut corpos, cena, mut inicio, mut itens)
+}
+
+@export("bolhas_tocar")
+pub fn exporta_tocar(corpos: [Corpo], cena: Cena, x: f32, y: f32) -> i32 { tocar(corpos, cena, x, y) }
